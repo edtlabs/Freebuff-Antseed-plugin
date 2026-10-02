@@ -40,7 +40,7 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Host ""
 Write-Host "Done. Reopen Freebuff's model picker - connections appear under" -ForegroundColor Green
-Write-Host "'Your providers'. The two image models are pinned at the bottom." -ForegroundColor Green
+Write-Host "'Your providers'. Only 100% free (all-peer $0) models are added." -ForegroundColor Green
 Write-Host ""
 Write-Host "To re-sync later:"
 Write-Host "  & `"$Bun`" `"$dest`""

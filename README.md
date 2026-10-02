@@ -1,10 +1,17 @@
 # Freebuff-Antseed-plugin
 
-Packages a Freebuff Desktop setup that adds **all free Antseed models as BYOK
-connections** — currently 12 free text models plus 2 top image models
-(`nano-banana-pro`, `seedream-v5-pro`, shown with an "(image)" suffix and
-always pinned at the **bottom** of the model picker) — so you can switch
-between them right in Freebuff's model picker.
+Packages a Freebuff Desktop setup that adds the **100% free Antseed models as
+BYOK connections** — currently 7 strictly-free text models (GLM 4.5 Flash,
+Qwen3 235B Instruct, Mistral Nemo, Llama 3.1 8B, Nemotron 120B, Nemotron 3
+Ultra, Gemma 4 E4B) — so you can switch between them right in Freebuff's model
+picker.
+
+**Strictly free means every peer offer charges $0/Mtok in and out.** Models
+where only *some* peers are free (e.g. `mimo-v2.6-flash`) are deliberately
+excluded: Freebuff can be routed to a paid or throttled peer, which surfaces as
+HTTP 429 rate-limit errors. Image-generation models are excluded too — the
+Antseed proxy cannot serve them through Freebuff's BYOK chat-completions path
+(HTTP 502).
 
 Install this on any other Freebuff Desktop.
 
@@ -46,16 +53,13 @@ connections appear under **"Your providers"**.
 
 ## How the sync works
 
-- Fetches `/v1/models` from the proxy and keeps every model whose peer
-  pricing is free:
-  - default mode: at least one peer charges $0/Mtok in **and** out
-  - `--strict`: **every** peer must charge $0
-- Text models are added sorted, named `Antseed · <model>`.
-- The top image models (`TOP_IMAGE_MODELS` in `sync.js`) are added named
-  `Antseed · <model> (image)` and **appended last** in `connections.json`,
-  which pins them at the bottom of the picker (picker order = array order).
-- Connections whose model is no longer free are removed (including their
-  stored secret).
+- Fetches `/v1/models` from the proxy and keeps only **strictly free** text
+  models: **every** peer offer must charge $0/Mtok in **and** out.
+- Models are added sorted, named `Antseed · <model>`.
+- Only `type: "text"` models are synced — image models are skipped.
+- Connections whose model is not strictly free are removed, including their
+  stored secret. This also prunes any previously-added partial-free or
+  `(image)` connections, so upgrading is self-cleaning.
 - **Non-Antseed connections are never touched.** Anything not pointing at
   `127.0.0.1:8377` is left as-is.
 - Secrets: stored under service `com.freebuff.byok.v1` in Windows Credential
@@ -66,16 +70,11 @@ connections appear under **"Your providers"**.
 ## Flags
 
 ```
---strict              require ALL peer offers to be $0 (default: any peer free)
 --dry-run             show what would change without writing anything
 --base-url <url>      override the proxy base URL (default http://127.0.0.1:8377/v1)
 ```
 
-## Changing the image picks
-
-Edit `TOP_IMAGE_MODELS` near the top of `sync.js` and re-run the sync. Only
-models that are actually free at the proxy get added, and they always end up
-at the bottom of the picker list.
+There is no longer a `--strict` flag: strict 100%-free is the only mode.
 
 ## Files touched
 
@@ -92,3 +91,7 @@ at the bottom of the picker list.
   `%APPDATA%\Freebuff\logs\orchestrator-stderr.log` for BYOK errors.
 - **Silent 500 on save** — timestamps must end with `Z`; the sync script
   handles this, but don't hand-edit `connections.json` without it.
+- **HTTP 429 on a model** — that model wasn't strictly free. Re-run the sync;
+  it prunes anything not strictly free.
+- **HTTP 502 on a model** — usually a non-chat model (image generation)
+  routed through BYOK chat completions. The sync no longer adds those.
