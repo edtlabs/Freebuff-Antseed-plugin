@@ -29,13 +29,18 @@ Write-Host "Antseed proxy is up."
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $dest = Join-Path $here "sync.js"
 
+# Pinned to the three models measured free on every observation. The proxy
+# shifts between paid and free peers, so an unpinned sync can let a paid
+# model back in. Edit this line to change the pinned set.
+$Pinned = "glm-4.5-flash,nemotron-120b-free,nemotron-3-ultra-free"
+
 Write-Host "Probing models for real cost (this sends a few tiny requests)..."
-& $Bun $dest --dry-run
+& $Bun $dest --dry-run --only $Pinned
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Host ""
 Write-Host "Applying sync..."
-& $Bun $dest
+& $Bun $dest --only $Pinned
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Host ""
@@ -44,4 +49,4 @@ Write-Host "'Your providers'. Only models the proxy ACTUALLY serves free are kep
 Write-Host "(verified by sending a real probe request, not by trusting /v1/models)." -ForegroundColor Green
 Write-Host ""
 Write-Host "To re-sync later:"
-Write-Host "  & `"$Bun`" `"$dest`""
+Write-Host "  & `"$Bun`" `"$dest`" --only `"$Pinned`""

@@ -47,11 +47,33 @@ const SERVICE = "com.freebuff.byok.v1";
 
 const argv = process.argv.slice(2);
 const dryRun = argv.includes("--dry-run");
+const verify = argv.includes("--verify");
 const trialsIdx = argv.indexOf("--trials");
 const TRIALS = trialsIdx > -1 ? Number(argv[trialsIdx + 1]) || 2 : 2;
 const baseUrlIdx = argv.indexOf("--base-url");
 const BASE_URL =
   baseUrlIdx > -1 ? argv[baseUrlIdx + 1] : "http://127.0.0.1:8377/v1";
+
+// The proxy's peer routing is not deterministic: a model with a free peer
+// can be billed on one call and free on the next as routing shifts between
+// peers. Measured over many runs, only some models are free EVERY time.
+// `--only a,b,c` pins the picker to an explicit allowlist so it stops
+// flip-flopping; those models are still probed unless already connected.
+const onlyIdx = argv.indexOf("--only");
+const ONLY = onlyIdx > -1
+  ? new Set(
+      argv[onlyIdx + 1]
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean),
+    )
+  : null;
+
+// The free peers behind these models are hard rate-limited -- a handful of
+// requests per minute, and a burst will start returning 429. Probing is
+// therefore expensive: it spends the same quota the user wants to spend on
+// real work. Requests are spaced out deliberately.
+const PROBE_GAP_MS = 2_500;
 
 const FALLBACK_SECRET = "sk-freebuff-local";
 const CONTEXT_WINDOW = 65536;
@@ -121,7 +143,7 @@ async function probeModel(model) {
     const { status, cost } = await probeOnce(model);
     if (status !== 200) return { verdict: `http-${status}`, minCost: null };
     if (cost !== null) minCost = Math.min(minCost, cost);
-    if (i < TRIALS - 1) await new Promise((r) => setTimeout(r, 300));
+    if (i < TRIALS - 1) await new Promise((r) => setTimeout(r, PROBE_GAP_MS));
   }
   if (minCost > 0) return { verdict: "billed", minCost };
   return { verdict: "free", minCost: 0 };
@@ -140,26 +162,10 @@ function looksAntseed(conn) {
 }
 
 async function main() {
-  const candidates = await fetchCandidates();
-  log(`candidate text models advertising a free peer: ${candidates.length}`);
-  log(`probing each ${TRIALS}x (a model must be free on EVERY trial)\n`);
-
-  const freeModels = [];
-  for (const model of candidates) {
-    const { verdict, minCost } = await probeModel(model);
-    const detail =
-      verdict === "billed" ? `billed $${minCost.toFixed(9)}/call` : verdict;
-    log(`  ${verdict === "free" ? "FREE  " : "drop  "} ${model}  (${detail})`);
-    if (verdict === "free") freeModels.push(model);
-  }
-
-  if (freeModels.length === 0) {
-    log("\nWARNING: no model probed as free. Leaving connections untouched.");
-    return;
-  }
-  log(`\ntruly free models: ${freeModels.length}`);
-  for (const m of freeModels) log(`  - ${m}`);
-
+  // Read the existing connections FIRST so we know which models were already
+  // verified. Re-probing those wastes the free peer's rate-limit budget and
+  // can knock a working model over into 429, so by default they are trusted
+  // and only NEW candidates are probed. Pass --verify to re-check them.
   await fs.mkdir(BYOK_DIR, { recursive: true });
   let connections = [];
   try {
@@ -172,6 +178,49 @@ async function main() {
 
   const others = connections.filter((c) => !looksAntseed(c));
   const seedConns = connections.filter(looksAntseed);
+  const alreadyConnected = new Set(seedConns.map((c) => c.model));
+
+  const candidates = await fetchCandidates();
+  const pool = ONLY ? candidates.filter((m) => ONLY.has(m)) : candidates;
+  if (ONLY) {
+    const missing = [...ONLY].filter((m) => !candidates.includes(m));
+    if (missing.length) {
+      log(`WARNING: --only names not offered by the proxy: ${missing.join(", ")}`);
+    }
+  }
+  const toProbe = verify
+    ? pool
+    : pool.filter((m) => !alreadyConnected.has(m));
+
+  log(`candidate text models advertising a free peer: ${candidates.length}`);
+  if (ONLY) log(`--only allowlist active: ${[...ONLY].join(", ")}`);
+  log(
+    `already connected (trusted, not re-probed): ${alreadyConnected.size}` +
+      (verify ? "" : "  [use --verify to re-check]"),
+  );
+  log(`probing ${toProbe.length} model(s) x${TRIALS} trial(s)\n`);
+
+  // Known-good models pass through untouched. A Set is required: with
+  // --verify a connected model is probed again and would otherwise be
+  // listed twice, creating a duplicate connection.
+  const freeSet = new Set(
+    [...alreadyConnected].filter((m) => !ONLY || ONLY.has(m)),
+  );
+  for (const model of toProbe) {
+    const { verdict, minCost } = await probeModel(model);
+    const detail =
+      verdict === "billed" ? `billed $${minCost.toFixed(9)}/call` : verdict;
+    log(`  ${verdict === "free" ? "FREE  " : "drop  "} ${model}  (${detail})`);
+    if (verdict === "free") freeSet.add(model);
+  }
+
+  if (freeSet.size === 0) {
+    log("\nWARNING: no model probed as free. Leaving connections untouched.");
+    return;
+  }
+  const freeModels = [...freeSet].sort();
+  log(`\nfree models: ${freeModels.length}`);
+  for (const m of freeModels) log(`  - ${m}`);
 
   // Locate an existing Antseed secret to clone.
   let seedSecret;
@@ -189,8 +238,46 @@ async function main() {
   let created = 0;
   let removed = 0;
 
+  // Drop Antseed connections that a --verify run proved are not free.
+  // Without --verify an existing connection is never removed just because
+  // probing it returned 429.
+  const kept = [];
+  const seen = new Set();
+  for (const c of seedConns) {
+    // Collapse any duplicate connections for the same model.
+    if (seen.has(c.model)) {
+      if (!dryRun) {
+        try {
+          await Bun.secrets.delete({ service: SERVICE, name: c.credentialRef });
+        } catch {}
+      }
+      log(`- removed duplicate ${c.name}`);
+      removed++;
+      continue;
+    }
+    if (freeSet.has(c.model)) {
+      seen.add(c.model);
+      kept.push(c);
+      continue;
+    }
+    if (!verify && alreadyConnected.has(c.model) && (!ONLY || ONLY.has(c.model))) {
+      log(`- kept ${c.name} (connected; not re-verified this run)`);
+      seen.add(c.model);
+      kept.push(c);
+      continue;
+    }
+    if (!dryRun) {
+      try {
+        await Bun.secrets.delete({ service: SERVICE, name: c.credentialRef });
+      } catch {}
+    }
+    log(`- removed ${c.name} (not actually free)`);
+    removed++;
+  }
+
+  // Any verified-free model with no connection yet still needs one.
   for (const model of freeModels) {
-    if (existingByModel.has(model)) continue;
+    if (seen.has(model)) continue;
     const id = randomUUID();
     const credentialRef = `connection:${id}:1`;
     const conn = {
@@ -203,32 +290,16 @@ async function main() {
       contextWindow: CONTEXT_WINDOW,
       maxOutputTokens: MAX_OUTPUT_TOKENS,
       credentialRef,
-      createdAt: now,
-      updatedAt: now,
+      createdAt: nowIso(),
+      updatedAt: nowIso(),
     };
-    seedConns.push(conn);
     if (!dryRun) {
       await Bun.secrets.set(SERVICE, credentialRef, seedSecret);
     }
     log(`+ created ${conn.name}`);
     created++;
-  }
-
-  // Remove Antseed connections the proxy does not actually serve for free.
-  const freeSet = new Set(freeModels);
-  const kept = [];
-  for (const c of seedConns) {
-    if (!freeSet.has(c.model)) {
-      if (!dryRun) {
-        try {
-          await Bun.secrets.delete({ service: SERVICE, name: c.credentialRef });
-        } catch {}
-      }
-      log(`- removed ${c.name} (not actually free)`);
-      removed++;
-      continue;
-    }
-    kept.push(c);
+    seen.add(model);
+    kept.push(conn);
   }
 
   const finalList = [...others, ...kept];
