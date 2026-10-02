@@ -93,12 +93,25 @@ def all_models():
 
 
 def main():
-    args = [a for a in sys.argv[1:] if not a.startswith("-")]
+    argv = sys.argv[1:]
     trials, gap = 3, 3.0
-    if "-n" in sys.argv:
-        trials = int(sys.argv[sys.argv.index("-n") + 1])
-    if "--gap" in sys.argv:
-        gap = float(sys.argv[sys.argv.index("--gap") + 1])
+    # Drop flags AND their values so "-n 5 gpt-oss" doesn't treat 5 as a model.
+    skip_next = False
+    args = []
+    for a in argv:
+        if skip_next:
+            skip_next = False
+            continue
+        if a in ("-n", "--gap"):
+            skip_next = True
+            continue
+        if a.startswith("-"):
+            continue
+        args.append(a)
+    if "-n" in argv:
+        trials = int(argv[argv.index("-n") + 1])
+    if "--gap" in argv:
+        gap = float(argv[argv.index("--gap") + 1])
 
     if "--all" in sys.argv:
         models = all_models()
