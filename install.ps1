@@ -29,10 +29,12 @@ Write-Host "Antseed proxy is up."
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $dest = Join-Path $here "sync.js"
 
-# Pinned to the three models measured free on every observation. The proxy
-# shifts between paid and free peers, so an unpinned sync can let a paid
-# model back in. Edit this line to change the pinned set.
-$Pinned = "glm-4.5-flash,nemotron-120b-free,nemotron-3-ultra-free"
+# Lineup policy: 2 text + 2 image. When the proxy exposes no image model
+# reachable over chat completions, the shortfall is added back to text, so
+# you get 3 text models instead. Edit these to change the shape.
+$TopText  = 2
+$TopImage = 2
+$Pinned   = "--top-text $TopText --top-image $TopImage"
 
 Write-Host "Probing models for real cost (this sends a few tiny requests)..."
 & $Bun $dest --dry-run --only $Pinned

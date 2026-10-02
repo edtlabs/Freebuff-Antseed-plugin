@@ -35,6 +35,35 @@ its stored secret.
 **Image-generation models are never added** — the Antseed proxy cannot serve
 them through Freebuff's BYOK chat-completions path (HTTP 502).
 
+## Images cannot work through BYOK — at all
+
+Every one of the proxy's 42 image models declares `supported_protocols:
+["openai-images"]`. **None** of them declare `openai-chat-completions`, which
+is the only protocol Freebuff's BYOK layer speaks. Adding one therefore always
+produces HTTP 502, regardless of price or availability.
+
+The sync only ever adds an image model if it declares chat-completions
+support, so this is future-proof: if the proxy ever ships a chat-capable image
+model, it will appear on its own with no code change. Until then the image
+half of the lineup is always empty.
+
+## Lineup policy
+
+The picker is shaped to a target of **2 text + 2 image**. When the requested
+images are not available, the shortfall is added back to text, so you get a
+full set either way:
+
+| Situation | Result |
+|-----------|--------|
+| 2+ chat-capable image models | 2 text + 2 image = **4** |
+| 0 chat-capable image models | 3 text = **3** |
+
+Only the top-N slots get probed, so the sync stays cheap. The ranking is the
+curated `PREFERRED_TEXT` list at the top of `sync.js` — the proxy exposes no
+quality signal (`capability_coverage` is all zeros), so edit that list to
+change which models you prefer. Text models are listed first and images last,
+which is the order they appear in the picker.
+
 ## Peer routing is not deterministic
 
 The proxy shifts a request between peers, so a model with one free peer can
@@ -69,6 +98,7 @@ Install this on any other Freebuff Desktop.
 | File | Purpose |
 |------|---------|
 | `sync.js` | Syncs `~/.config/freebuff/byok/connections.json` with the free models offered by the local Antseed proxy |
+| `check_model.py` | Measures what a model actually costs, so you can verify the app's "free" label |
 | `install.ps1` | One-shot installer: copies `sync.js`, runs the first sync, prints a summary |
 | `README.md` | This file |
 
@@ -128,10 +158,12 @@ connections appear under **"Your providers"**.
 ## Flags
 
 ```
+--top-text <n>        text models to show; image shortfall is added back (default 2)
+--top-image <n>       image models to show (default 2)
 --dry-run             show what would change without writing anything
 --trials <n>          probes per model; must be free on ALL of them (default 2)
 --verify              re-probe already-connected models too (spends quota)
---only <a,b,c>        pin the picker to an explicit allowlist
+--only <a,b,c>        pin the picker to an explicit allowlist, ignoring the policy
 --base-url <url>      override the proxy base URL (default http://127.0.0.1:8377/v1)
 ```
 
@@ -157,5 +189,7 @@ There is no `--strict` flag: measured-actually-free is the only mode.
   avoid `--verify` in a loop.
 - **A model vanished from the picker** — it stopped probing as free. Run with
   `--dry-run --trials 5` to see the measured verdict for every candidate.
-- **HTTP 502 on a model** — usually a non-chat model (image generation)
-  routed through BYOK chat completions. The sync no longer adds those.
+- **HTTP 502 on a model** — an image-generation model. None of them support
+  chat completions, so this is expected; the sync never adds them.
+- **A model I expected is missing** — it is not free. Run
+  `python check_model.py <model>` to see its measured cost.

@@ -69,6 +69,51 @@ const ONLY = onlyIdx > -1
     )
   : null;
 
+// How many models to surface, by kind. The intended shape is 2 text +
+// 2 image. When the requested images are not available the shortfall is
+// added back to the text count, so the picker still shows a full set
+// (2 text + 2 image = 4, or 3 text + 0 image = 3).
+const numFlag = (name, dflt) => {
+  const i = argv.indexOf(name);
+  return i > -1 ? Number(argv[i + 1]) || dflt : dflt;
+};
+const TOP_TEXT = numFlag("--top-text", 2);
+const TOP_IMAGE = numFlag("--top-image", 2);
+
+// Preferred order for picking "the top N" text models. The proxy exposes no
+// quality or ranking signal (capability_coverage is all zeros), so this is a
+// curated list -- edit it to taste. Anything not listed is appended
+// alphabetically after these.
+const PREFERRED_TEXT = [
+  "nemotron-3-ultra-free",
+  "nemotron-120b-free",
+  "glm-4.5-flash",
+  "glm-4-7-flash",
+  "qwen3-235b-instruct",
+  "mistral-nemo",
+  "llama-3.1-8b",
+  "gemma-4-e4b",
+  "deepseek-v4-flash",
+  "mimo-v2.6-flash",
+];
+
+// Freebuff's BYOK layer only speaks OpenAI chat completions. Every image
+// model the proxy offers currently declares only "openai-images", so none
+// of them can be reached this way -- adding one produces HTTP 502. Kept
+// behind this check so it starts working by itself if the proxy ever
+// exposes a chat-capable image model.
+const CHAT_PROTOCOL = "openai-chat-completions";
+
+function rankText(models) {
+  const order = new Map(PREFERRED_TEXT.map((m, i) => [m, i]));
+  return [...models].sort((a, b) => {
+    const ia = order.has(a) ? order.get(a) : Number.MAX_SAFE_INTEGER;
+    const ib = order.has(b) ? order.get(b) : Number.MAX_SAFE_INTEGER;
+    if (ia !== ib) return ia - ib;
+    return a < b ? -1 : a > b ? 1 : 0;
+  });
+}
+
 // The free peers behind these models are hard rate-limited -- a handful of
 // requests per minute, and a burst will start returning 429. Probing is
 // therefore expensive: it spends the same quota the user wants to spend on
@@ -94,17 +139,25 @@ async function fetchCandidates() {
   const res = await fetch(`${BASE_URL}/models`);
   if (!res.ok) throw new Error(`models endpoint ${res.status}`);
   const data = await res.json();
-  const out = [];
+  const text = [];
+  const image = [];
   for (const m of data.data ?? []) {
-    if (m.type !== "text") continue;
     const peers = m.peers ?? [];
     if (peers.length === 0) continue;
     const advertisesFree = peers.some(
       (p) => (p.inputUsdPerMillion ?? -1) === 0 && (p.outputUsdPerMillion ?? -1) === 0,
     );
-    if (advertisesFree) out.push(m.id);
+    if (!advertisesFree) continue;
+    if (m.type === "text") {
+      text.push(m.id);
+    } else if (m.type === "image") {
+      // Only image models reachable over chat completions can be used.
+      if ((m.supported_protocols ?? []).includes(CHAT_PROTOCOL)) {
+        image.push(m.id);
+      }
+    }
   }
-  return out.sort();
+  return { text: text.sort(), image: image.sort() };
 }
 
 // Send one tiny completion and report what actually happened.
@@ -180,10 +233,40 @@ async function main() {
   const seedConns = connections.filter(looksAntseed);
   const alreadyConnected = new Set(seedConns.map((c) => c.model));
 
-  const candidates = await fetchCandidates();
-  const pool = ONLY ? candidates.filter((m) => ONLY.has(m)) : candidates;
+  const all = await fetchCandidates();
+  const candidates = all.text;
+  log(
+    `free-peer candidates: ${all.text.length} text, ` +
+      `${all.image.length} image reachable over chat completions`,
+  );
+
+  // Work out the target lineup before probing, so we only spend quota on the
+  // models that could actually make the cut.
+  let targetText = candidates;
+  let targetImage = [];
+  if (!ONLY) {
+    const ranked = rankText(candidates);
+    // Shortfall in images is added back to text, so the picker is still full:
+    // 2 text + 2 image when images exist, otherwise 3 text.
+    const imageShortfall = Math.max(0, TOP_IMAGE - all.image.length);
+    const textCount = TOP_TEXT + imageShortfall;
+    targetText = ranked.slice(0, textCount);
+    targetImage = all.image.slice(0, TOP_IMAGE);
+    log(
+      `target lineup: ${textCount} text + ${targetImage.length} image ` +
+        `(asked for ${TOP_TEXT} + ${TOP_IMAGE})`,
+    );
+    for (const m of targetText) log(`    text  ${m}`);
+    for (const m of targetImage) log(`    image ${m}`);
+  }
+
+  const pool = ONLY
+    ? [...candidates, ...all.image].filter((m) => ONLY.has(m))
+    : [...targetText, ...targetImage];
   if (ONLY) {
-    const missing = [...ONLY].filter((m) => !candidates.includes(m));
+    const missing = [...ONLY].filter(
+      (m) => !candidates.includes(m) && !all.image.includes(m),
+    );
     if (missing.length) {
       log(`WARNING: --only names not offered by the proxy: ${missing.join(", ")}`);
     }
@@ -192,7 +275,6 @@ async function main() {
     ? pool
     : pool.filter((m) => !alreadyConnected.has(m));
 
-  log(`candidate text models advertising a free peer: ${candidates.length}`);
   if (ONLY) log(`--only allowlist active: ${[...ONLY].join(", ")}`);
   log(
     `already connected (trusted, not re-probed): ${alreadyConnected.size}` +
@@ -218,7 +300,29 @@ async function main() {
     log("\nWARNING: no model probed as free. Leaving connections untouched.");
     return;
   }
-  const freeModels = [...freeSet].sort();
+
+  // Shape the final lineup: ranked text first, then images. Without --only
+  // the set is capped to the requested top-N so the picker never grows beyond
+  // the requested size, even if more models probe as free.
+  let freeModels;
+  if (ONLY) {
+    freeModels = [...freeSet].sort();
+  } else {
+    const freeText = rankText([...freeSet].filter((m) => candidates.includes(m)));
+    const freeImage = [...freeSet].filter((m) => all.image.includes(m));
+    const imageShortfall = Math.max(0, TOP_IMAGE - freeImage.length);
+    const textCap = Math.min(freeText.length, TOP_TEXT + imageShortfall);
+    freeModels = [...freeText.slice(0, textCap), ...freeImage.slice(0, TOP_IMAGE)];
+  }
+
+  const chosen = new Set(freeModels);
+  for (const m of [...freeSet]) {
+    if (!chosen.has(m)) {
+      log(`  (over quota, not adding ${m})`);
+      freeSet.delete(m);
+    }
+  }
+
   log(`\nfree models: ${freeModels.length}`);
   for (const m of freeModels) log(`  - ${m}`);
 
