@@ -1,0 +1,46 @@
+# Freebuff-Antseed-plugin installer.
+# Copies sync.js into place, runs the first sync with the bundled Bun,
+# and prints a summary. Requires the Antseed proxy on 127.0.0.1:8377.
+
+$ErrorActionPreference = "Stop"
+
+$BunCandidates = @(
+  "$env:LOCALAPPDATA\Programs\@codebufffreebuff-desktop\resources\bun\bun.exe",
+  "$env:ProgramFiles\Freebuff Desktop\resources\bun\bun.exe"
+)
+
+$Bun = $BunCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+if (-not $Bun) {
+  Write-Host "ERROR: Freebuff Desktop (bundled bun.exe) not found." -ForegroundColor Red
+  exit 1
+}
+Write-Host "Using bundled Bun: $Bun"
+
+# Sanity-check the proxy before touching anything.
+try {
+  $null = Invoke-RestMethod "http://127.0.0.1:8377/v1/models" -TimeoutSec 5
+} catch {
+  Write-Host "ERROR: Antseed proxy not reachable at http://127.0.0.1:8377/v1" -ForegroundColor Red
+  Write-Host "Start the Antseed proxy first, then re-run this installer."
+  exit 1
+}
+Write-Host "Antseed proxy is up."
+
+$here = Split-Path -Parent $MyInvocation.MyCommand.Path
+$dest = Join-Path $here "sync.js"
+
+Write-Host "Running first sync (dry-run preview)..."
+& $Bun $dest --dry-run
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+Write-Host ""
+Write-Host "Applying sync..."
+& $Bun $dest
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+Write-Host ""
+Write-Host "Done. Reopen Freebuff's model picker - connections appear under" -ForegroundColor Green
+Write-Host "'Your providers'. The two image models are pinned at the bottom." -ForegroundColor Green
+Write-Host ""
+Write-Host "To re-sync later:"
+Write-Host "  & `"$Bun`" `"$dest`""
