@@ -29,7 +29,7 @@ Write-Host "Antseed proxy is up."
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $dest = Join-Path $here "sync.js"
 
-Write-Host "Running first sync (dry-run preview)..."
+Write-Host "Probing models for real cost (this sends a few tiny requests)..."
 & $Bun $dest --dry-run
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -40,7 +40,8 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Host ""
 Write-Host "Done. Reopen Freebuff's model picker - connections appear under" -ForegroundColor Green
-Write-Host "'Your providers'. Only 100% free (all-peer $0) models are added." -ForegroundColor Green
+Write-Host "'Your providers'. Only models the proxy ACTUALLY serves free are kept" -ForegroundColor Green
+Write-Host "(verified by sending a real probe request, not by trusting /v1/models)." -ForegroundColor Green
 Write-Host ""
 Write-Host "To re-sync later:"
 Write-Host "  & `"$Bun`" `"$dest`""
